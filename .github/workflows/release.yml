@@ -1,0 +1,159 @@
+name: "Release"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GNU_BASH_VERSION: "5.3.20"
+
+jobs:
+  prepare_source:
+    name: "Prepare source"
+    if: github.repository == 'buildzaku/bash'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Download and verify GNU Bash"
+        run: |
+          while read -r _ file; do
+            curl -fsSL --retry 3 --create-dirs "https://ftp.gnu.org/gnu/bash/$file" -o "$file"
+          done < sources.sha256
+          sha256sum --check --strict sources.sha256
+        shell: bash
+
+      - name: "Apply patches and package source"
+        run: |
+          base_dir="bash-${GNU_BASH_VERSION%.*}"
+          source_dir="bash-$GNU_BASH_VERSION"
+          tar -xzf "$base_dir.tar.gz"
+          while read -r _ file; do
+            if [[ "$file" == "$base_dir-patches/"* ]]; then
+              patch --batch --forward --no-backup-if-mismatch -d "$base_dir" -p0 < "$file"
+            fi
+          done < sources.sha256
+
+          mv "$base_dir" "$source_dir"
+          mkdir "$source_dir/buildzaku"
+          cp .github/workflows/release.yml sources.sha256 LICENSE "$source_dir/buildzaku/"
+          tar -czf "$source_dir-source.tar.gz" "$source_dir"
+        shell: bash
+
+      - name: "Upload source"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: bash-${{ env.GNU_BASH_VERSION }}-source.tar.gz
+          archive: false
+          if-no-files-found: error
+
+  build:
+    name: "Build ${{ matrix.name }}"
+    needs: prepare_source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "macOS ARM64"
+            os: macos-26
+            arch: aarch64
+          - name: "macOS x86_64"
+            os: macos-26-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: "Download source"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bash-${{ env.GNU_BASH_VERSION }}-source.tar.gz
+
+      - name: "Build Bash"
+        env:
+          CFLAGS: "-Os"
+        run: |
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          tar -xzf "bash-$GNU_BASH_VERSION-source.tar.gz"
+          cd "bash-$GNU_BASH_VERSION"
+
+          ./configure --with-curses --disable-nls
+          make -j"$(sysctl -n hw.logicalcpu)" bash
+
+          GNU_BASH_BINARY="bash-$GNU_BASH_VERSION-macos-$ARCH"
+          mv bash "../$GNU_BASH_BINARY"
+          echo "GNU_BASH_BINARY=$GNU_BASH_BINARY" >>"$GITHUB_ENV"
+        shell: bash
+
+      - name: "Verify Bash"
+        run: |
+          version=$("./$GNU_BASH_BINARY" -c 'printf "%s.%s.%s" "${BASH_VERSINFO[@]:0:3}"')
+          if [[ "$version" != "$GNU_BASH_VERSION" ]]; then
+            echo "::error::Unexpected Bash version: $version"
+            exit 1
+          fi
+
+          arch=$(lipo -archs "$GNU_BASH_BINARY")
+          if [[ "$arch" == "arm64" ]]; then
+            arch="aarch64"
+          fi
+          if [[ "$arch" != "$ARCH" ]]; then
+            echo "::error::Unexpected Bash architecture: $arch"
+            exit 1
+          fi
+
+          dependencies=$(otool -L "$GNU_BASH_BINARY" | awk 'NR > 1 { print $1 }')
+          has_ncurses=false
+          while read -r dependency; do
+            case "$dependency" in
+            /usr/lib/libncurses.*) has_ncurses=true ;;
+            /usr/lib/* | /System/Library/*) ;;
+            *)
+              echo "::error::Unexpected Bash dependency: $dependency"
+              exit 1
+              ;;
+            esac
+          done <<< "$dependencies"
+          if ! $has_ncurses; then
+            echo "::error::Bash is not linked against system ncurses"
+            exit 1
+          fi
+        shell: bash
+
+      - name: "Upload Bash"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.GNU_BASH_BINARY }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: "Release"
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: "Download release assets"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+
+      - name: "Create release"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GNU_BASH_VERSION" \
+            "bash-$GNU_BASH_VERSION-macos-aarch64" \
+            "bash-$GNU_BASH_VERSION-macos-x86_64" \
+            "bash-$GNU_BASH_VERSION-source.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Bash $GNU_BASH_VERSION" \
+            --notes "GNU Bash $GNU_BASH_VERSION for macOS, built from the official GNU source code."
+        shell: bash
